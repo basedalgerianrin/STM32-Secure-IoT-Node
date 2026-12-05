@@ -64,19 +64,27 @@ Each command's effect:
 
 ### 3.5 Tamper detection
 
-1. The TIM6 interrupt sets a flag only; no I2C is done inside the interrupt.
-2. The main loop reads the LSM6DSL accelerometer through the BSP driver.
-3. If armed and the reading changes by more than a threshold (about 0.3 g on any axis, tuned on the real board), the node does three things:
-   - sets the tamper state,
-   - publishes `tamper-state=1` and `security-events: TAMPER`,
-   - blinks LED2.
-4. The alarm stays on until DISARM.
+Threat covered: the device is physically moved, picked up or tilted, for example to steal it, open it, or attach a debugger.
 
-### 3.6 Rules shared by all handlers
+1. On ARM, the board reads the LSM6DSL accelerometer once (BSP driver, values in mg) and stores the reading as the reference.
+2. The TIM6 interrupt (every 100 ms) sets a flag only; no I2C is done inside the interrupt. The main loop then reads the accelerometer and compares each axis with the reference.
+3. Tampering is declared when any axis differs from the reference by more than 300 mg on 2 readings in a row (200 ms). The threshold is tuned on the real board. A single reading over the threshold is ignored, so a bump to the desk does not trigger it.
+4. On tamper, the node:
+   - sets the tamper state,
+   - publishes `tamper-state=1` and `security-events: TAMPER x=.. y=.. z=..`,
+   - blinks LED2.
+5. The alarm latches until DISARM. Putting the board back down does not clear it.
+
+### 3.6 Boot event (power-cut visibility)
+
+Known weakness: cutting the power defeats the tamper alarm, because there is no battery. To make that visible, the node publishes `BOOT session=<hex>` to `security-events` once after connecting. An unexpected reboot then appears in the dashboard log.
+
+### 3.7 Rules shared by all handlers
 
 - MQTT callbacks only copy the message and set a flag. All work and publishing happen in the main loop, following the existing `verifyPending` pattern.
 - Every input is length-checked before it is copied into a buffer.
-- Messages to `security-events` are limited to 1 every 2 seconds, so the total stays under Adafruit's 30 messages a minute. Telemetry already uses about 12 a minute.
+- Messages to `security-events` are limited to 1 every 4 seconds, so the total stays under Adafruit's 30 messages a minute: at most 15 events plus about 12 telemetry messages. Events that are throttled still appear in PuTTY.
+- Rejected input is echoed into the log only after sanitising: it is cut to 16 characters and any non-printable character is replaced with `?`. This stops log injection.
 
 ## 4. Dashboard (Adafruit IO)
 
@@ -105,6 +113,7 @@ Credentials are read from environment variables and are never written in the scr
 - [ ] PuTTY shows a signed publish every 10 s, and verified-temp appears on the gauge.
 - [ ] The slider changes LED1 brightness smoothly, and the slider at 0 turns LED1 off.
 - [ ] ARM, then shaking the board, turns tamper on in the indicator, adds `TAMPER` to the log and blinks LED2. DISARM clears it.
+- [ ] Pressing the reset button produces a `BOOT session=...` entry in the dashboard log, with a new session ID.
 - [ ] During LOCKDOWN the slider is rejected and the rejection is logged.
 - [ ] Clicking buttons rapidly (more than 5 times in 10 s) triggers a `REJECT rate` log entry.
 - [ ] Each of the three attack-script steps is rejected on the board and on the dashboard.
