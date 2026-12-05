@@ -6,6 +6,7 @@ Core/Inc/Wifi_Credentials.h
 # Build output
 Debug/
 Release/
+tests/run_tests
 
 # IDE local state
 .metadata/
