@@ -1,0 +1,12 @@
+# Secrets: never commit
+Core/Inc/SecretKey.h
+Core/Inc/CloudBrokerCredentials.h
+Core/Inc/Wifi_Credentials.h
+
+# Build output
+Debug/
+Release/
+
+# IDE local state
+.metadata/
+*.launch

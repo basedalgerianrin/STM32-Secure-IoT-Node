@@ -1,0 +1,451 @@
+/***************************************************************************************************
+* userApp.c
+*
+*  Created on: Oct 3, 2025
+*  Author: Niall.OKeeffe@atu.ie
+*
+* Demo application to connect to a cloud based MQTT broker
+* Data communication is un-encrypted using port 1883
+*
+* Before running the code: -
+* 1. open /Core/Inc/WiFi_Credentials.h and enter WiFi access point SSID and password
+* 2. open /Core/Inc/CloudBrokerCredentials.h and enter your broker credentials
+* 3. Change the publish topic in the userApp() while(1) loop
+* 4. Change the subscribe topic in the userApp() function
+* 5. Change the subscribe topic in the subscribeMessageHandler() function
+*
+*
+* Application Functionality
+* 1. Fetches the epoch time from st.com and uses it to start the RTC with a 1-second wake-up interrupt
+* 2. Connects to wireless access point and then to cloud DNS
+* 3. Connects to MQTT broker
+* 4. Subscribes to a single topic
+* 5. Prints date and time every second
+* 6. Publishes to a topic every time button is pressed
+* 7. Subscribe callback function runs every time a publish message is received from the broker
+********************************************************************************************************
+ *
+ */
+
+#include "main.h"
+#include "userApp.h"
+#include "security.h"
+#include "stm32l475e_iot01_tsensor.h"
+#include "stm32l475e_iot01_accelero.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PUBLISH_INTERVAL_S 10	//Adafruit IO free tier allows ~30 messages/minute
+
+extern UART_HandleTypeDef huart1;
+extern RNG_HandleTypeDef hrng;
+extern int network_wr(Network* n, unsigned char* buffer, int len, int timeout_ms);
+extern int network_rd(Network* n, unsigned char* buffer, int len, int timeout_ms);
+extern int net_if_init(void * if_ctxt);
+extern int net_if_deinit(void * if_ctxt);
+extern int net_if_reinit(void * if_ctxt);
+extern int wifi_net_if_init(void * if_ctxt);
+
+uint8_t timeDisplay = 0, publishTemperature = 0;
+static uint8_t secondsCount = 0;
+
+//Feed topics, built at start-up from your Adafruit IO username
+static char topicTelemetry[MQTT_TOPIC_BUFFER_SIZE];	//signed messages (text feed)
+static char topicVerified[MQTT_TOPIC_BUFFER_SIZE];	//only authentic values (number feed -> gauge)
+static char topicEvents[MQTT_TOPIC_BUFFER_SIZE];	//security log (text feed -> stream block)
+
+//Result of the last verification, handed from the callback to the main loop
+static volatile uint8_t verifyPending = 0;
+static sec_result_t lastResult;
+static int32_t lastVerifiedTemp;
+
+net_hnd_t hnet;
+Network network;
+MQTTPacket_connectData options = MQTTPacket_connectData_initializer;
+net_sockhnd_t socket;
+
+
+typedef struct {
+  char *HostName;
+  char *HostPort;
+  char *ConnSecurity;
+  char *MQClientId;
+  char *MQUserName;
+  char *MQUserPwd;
+#ifdef LITMUS_LOOP
+  char *LoopTopicId;
+#endif
+} device_config_t;
+
+/*------------------------------------------------------------------
+ * RTC timer event callback function
+ * Runs every second
+ ------------------------------------------------------------------*/
+void HAL_RTCEx_WakeUpTimerEventCallback (RTC_HandleTypeDef * hrtc) {
+	timeDisplay = 1;
+	if (++secondsCount >= PUBLISH_INTERVAL_S) {
+		secondsCount = 0;
+		publishTemperature = 1;
+	}
+}
+
+
+
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
+{
+  switch (GPIO_Pin)
+  {
+	case (GPIO_PIN_1):
+	{
+		SPI_WIFI_ISR();
+		break;
+	}
+
+	case (BUTTON_EXTI13_Pin) :
+	{
+		printf("User button pressed\r\n\n");
+		publishTemperature = 1;
+		break;	//was missing in the original
+	}
+
+    default:
+    {
+      break;
+    }
+  }
+}
+
+/*--------------------------------------------------------------------------
+ * Subscribe message callback function
+ * Called every time a publish meassage is received from a subscribed topic
+ --------------------------------------------------------------------------*/
+void subscribeMessageHandler(MessageData* data)
+{
+	static char mqtt_msg[MQTT_MSG_BUFFER_SIZE], mqtt_topic[MQTT_TOPIC_BUFFER_SIZE];
+	size_t msgLen = data->message->payloadlen;
+	size_t topicLen = data->topicName->lenstring.len;
+
+	/*
+	 * SECURITY FIX: the original used payloadlen+1 (chosen by whoever sent the
+	 * message) as the snprintf size, which could write past mqtt_msg.
+	 * Clamp lengths to the buffer sizes and copy with memcpy instead.
+	 */
+	if (msgLen >= sizeof(mqtt_msg)) msgLen = sizeof(mqtt_msg) - 1;
+	if (topicLen >= sizeof(mqtt_topic)) topicLen = sizeof(mqtt_topic) - 1;
+	memcpy(mqtt_msg, data->message->payload, msgLen);
+	mqtt_msg[msgLen] = '\0';
+	memcpy(mqtt_topic, data->topicName->lenstring.data, topicLen);
+	mqtt_topic[topicLen] = '\0';
+
+	printf("\r\nReceived on %s: %s\r\n", mqtt_topic, mqtt_msg);
+
+	if (strcmp(mqtt_topic, topicTelemetry) == 0) {
+		//Verify here, but publish the result from the main loop:
+		//publishing from inside an MQTT callback can corrupt the client's buffers
+		lastResult = sec_verify(mqtt_msg, msgLen, &lastVerifiedTemp);
+		verifyPending = 1;
+	}
+}
+
+
+/*--------------------------------------------------------------------------
+ * Publish a text string to a topic (QoS 0)
+ --------------------------------------------------------------------------*/
+static void publishString(MQTTClient *client, const char *topic, const char *text)
+{
+	MQTTMessage msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.qos = QOS0;
+	msg.payload = (char *)text;
+	msg.payloadlen = strlen(text);
+	if (MQTTPublish(client, topic, &msg) != MQSUCCESS) {
+		printf("Publish to %s failed\r\n", topic);
+	}
+}
+
+void userApp() {
+	char signedMsg[SEC_MAX_MSG_LEN];
+	char textBuf[64];
+	int32_t tempTenths;
+	uint32_t sessionId;
+	int32_t ret;
+
+	//Network and MQTT variables
+	MQTTClient client;
+
+	//RTC variables
+	RTC_TimeTypeDef sTime;
+	RTC_DateTypeDef sDate;
+	char timeBuffer[40];
+
+	printf("Starting user application\r\n\n");
+
+	//LED off at initialisation
+	HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+
+	//Real temperature sensor (HTS221) instead of rand()
+	if (BSP_TSENSOR_Init() != TSENSOR_OK) {
+		printf("Temperature sensor init failed\r\n");
+	}
+
+	//New random session id every boot, from the hardware RNG (not rand())
+	if (HAL_RNG_GenerateRandomNumber(&hrng, &sessionId) != HAL_OK) {
+		printf("RNG failed - halting\r\n");
+		while(1);
+	}
+	sec_init(sessionId);
+	printf("Security session id: %08lX\r\n", (unsigned long)sessionId);
+
+	//Feed keys - create these three feeds in Adafruit IO first
+	snprintf(topicTelemetry, sizeof(topicTelemetry), "%s/feeds/secure-telemetry", CloudBroker_Username);
+	snprintf(topicVerified, sizeof(topicVerified), "%s/feeds/verified-temp", CloudBroker_Username);
+	snprintf(topicEvents, sizeof(topicEvents), "%s/feeds/security-events", CloudBroker_Username);
+
+	//Connect to Adafriot IO MQTT broker
+	brokerConnect(&client);
+
+	//Subscribe to our own telemetry feed: the board acts as the verifier,
+	//so anything posted to this feed (by us OR an attacker) gets checked
+	ret = MQTTSubscribe(&client, topicTelemetry, QOS0, (subscribeMessageHandler));
+	if (ret != MQSUCCESS) {
+		printf("\n\rSubscribe failed: %ld\r\n", ret);
+	}
+	else {
+		printf("\n\rSubscribed to %s\r\n", topicTelemetry);
+		ret = MQTTYield(&client, 500);
+	}
+	HAL_Delay(1000);
+	publishString(&client, topicEvents, "Device booted - new security session");
+
+
+	while(1) {
+		ret = MQTTYield(&client, 500);	//check for published messages from cloud - do not remove!
+
+		/*
+		 * Display date/time every second
+		 */
+		if(timeDisplay) {
+			timeDisplay = 0;
+			HAL_RTC_GetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
+			HAL_RTC_GetDate(&hrtc, &sDate, RTC_FORMAT_BIN);
+			sprintf(timeBuffer, "%02d/%02d/%02d %02d:%02d:%02d\r\n", sDate.Date, sDate.Month, sDate.Year, sTime.Hours+1, sTime.Minutes, sTime.Seconds);
+			printf("%s", timeBuffer);
+		}
+
+		/*
+		 * Every PUBLISH_INTERVAL_S seconds (or on button press):
+		 * read the real sensor, sign the reading, publish it
+		 */
+		if(publishTemperature) {
+			publishTemperature = 0;
+			tempTenths = (int32_t)(BSP_TSENSOR_ReadTemp() * 10.0f);	//e.g. 23.1C -> 231 (avoids %f)
+
+			if (sec_sign(tempTenths, signedMsg, sizeof(signedMsg)) > 0) {
+				publishString(&client, topicTelemetry, signedMsg);
+				printf("Published signed: %s\r\n", signedMsg);
+			}
+			else {
+				printf("Signing failed\r\n");
+			}
+		}
+
+		/*
+		 * A message arrived on the telemetry feed and was verified
+		 */
+		if(verifyPending) {
+			verifyPending = 0;
+			printf("Verification: %s\r\n", sec_result_str(lastResult));
+
+			if (lastResult == SEC_OK) {
+				//Only authentic, fresh data reaches the dashboard gauge
+				snprintf(textBuf, sizeof(textBuf), "%s%ld.%ld", (lastVerifiedTemp < 0) ? "-" : "",
+				         labs(lastVerifiedTemp) / 10, labs(lastVerifiedTemp) % 10);
+				publishString(&client, topicVerified, textBuf);
+			}
+			else {
+				//Attack detected: log it and flash the LED
+				publishString(&client, topicEvents, sec_result_str(lastResult));
+				for (int i = 0; i < 6; i++) {
+					HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+					HAL_Delay(100);
+				}
+			}
+		}
+
+	}
+}
+
+void brokerConnect(MQTTClient * client) {
+	int32_t ret;
+	//Network and MQTT variables
+	device_config_t MQTT_Config;
+	static unsigned char mqtt_send_buffer[MQTT_SEND_BUFFER_SIZE];
+	static unsigned char mqtt_read_buffer[MQTT_READ_BUFFER_SIZE];
+	net_ipaddr_t ipAddr;
+	net_macaddr_t macAddr;
+
+	//Added
+	//bool b_mqtt_connected           = false;
+	//const char * connectionString   = NULL;
+	//device_config_t * device_config = NULL;
+#ifdef USE_MBED_TLS
+	conn_sec_t connection_security  = CONN_SEC_UNDEFINED;
+	const char * device_cert  = NULL;
+	const char * device_key   = NULL;
+#endif
+
+	//Initialise MQTT broker structure
+	//Fill in this section with MQTT broker credentials from header file
+	MQTT_Config.HostName = CloudBroker_HostName;
+	MQTT_Config.HostPort = CloudBroker_Port;
+	MQTT_Config.ConnSecurity = "0";	//plain TCP connection with no security
+	MQTT_Config.MQUserName = CloudBroker_Username;
+	MQTT_Config.MQUserPwd = CloudBroker_Password;
+
+	//Initialise WiFi network
+	if (net_init(&hnet, NET_IF, (wifi_net_if_init)) != NET_OK) {
+	//if (net_init(&hnet, NET_IF, (net_if_init)) != NET_OK) {
+		printf("\n\rError");
+	}
+	else {
+		printf("\n\rOK");
+	}
+	HAL_Delay(500);
+
+	printf("\n\rRetrieving the IP address.");
+
+	if (net_get_ip_address(hnet, &ipAddr) != NET_OK) {
+		printf("\n\rError 2");
+	}
+	else
+	{
+		switch(ipAddr.ipv) {
+			case NET_IP_V4:
+				printf("\n\rIP address: %d.%d.%d.%d\n\r", ipAddr.ip[12], ipAddr.ip[13], ipAddr.ip[14], ipAddr.ip[15]);
+				break;
+			case NET_IP_V6:
+			default:
+				printf("\n\rError 3");
+		}
+	}
+
+	if (net_get_mac_address(hnet, &macAddr) == NET_OK) {
+		printf("\n\rMac Address: %02x:%02x:%02x:%02x:%02x:%02x\r\n",
+	               macAddr.mac[0], macAddr.mac[1], macAddr.mac[2], macAddr.mac[3], macAddr.mac[4], macAddr.mac[5]);
+	}
+
+	/*
+	* Fetch the epoch time from st.com and use it to set the RTC time
+	*/
+	if (setRTCTimeDateFromNetwork(true) != TD_OK) {
+		printf("Fail setting time\r\n");
+	}
+	else {
+		printf("Time set, Starting RTC\r\n");
+		//RTC started with a 1-second wake-up interrupt
+		HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, 2047, RTC_WAKEUPCLOCK_RTCCLK_DIV16);
+	}
+#ifdef USE_MBED_TLS
+	printf("Connecting to MQTT Broker Server using TLS\r\n\n");
+	//Create network socket
+	//ret = net_sock_create(hnet, &socket, NET_PROTO_TCP);
+	connection_security = CONN_SEC_SERVERAUTH;
+	//ret = net_sock_create(hnet, &socket, (connection_security == CONN_SEC_NONE) ? NET_PROTO_TCP :NET_PROTO_TLS);
+	ret = net_sock_create(hnet, &socket, NET_PROTO_TLS);
+#else
+	printf("Connecting to MQTT Broker Server\r\n\n");
+	ret = net_sock_create(hnet, &socket, NET_PROTO_TCP);
+#endif
+	if (ret != NET_OK)
+	{
+		printf("\n\rCould not create the socket.\r\n");
+		printf("Check MQTT broker configuration settings.\r\n");
+		while(1);
+	}
+	else
+	{
+#ifdef USE_MBED_TLS
+		//ret |= net_sock_setopt(socket, "sock_noblocking", NULL, 0);
+        switch(connection_security)
+        {
+          case CONN_SEC_MUTUALAUTH:
+            ret |= ((checkTLSRootCA() != 0) && (checkTLSDeviceConfig() != 0) )
+              || (getTLSKeys(&ca_cert, &device_cert, &device_key) != 0);
+            ret |= net_sock_setopt(socket, "tls_server_name", (void *) CloudBroker_HostName, strlen(CloudBroker_HostName) + 1);
+            ret |= net_sock_setopt(socket, "tls_ca_certs",    (void *) ca_cert,                 strlen(ca_cert) + 1);
+            ret |= net_sock_setopt(socket, "tls_dev_cert",    (void *) device_cert,             strlen(device_cert) + 1);
+            ret |= net_sock_setopt(socket, "tls_dev_key",     (void *) device_key,              strlen(device_key) + 1);
+            break;
+          case CONN_SEC_SERVERNOAUTH:
+            ret |= net_sock_setopt(socket, "tls_server_noverification", NULL, 0);
+            ret |= (checkTLSRootCA() != 0)
+              || (getTLSKeys(&ca_cert, NULL, NULL) != 0);
+            ret |= net_sock_setopt(socket, "tls_server_name", (void *) CloudBroker_HostName, strlen(CloudBroker_HostName) + 1);
+            ret |= net_sock_setopt(socket, "tls_ca_certs",    (void *) ca_cert,                 strlen(ca_cert) + 1);
+              break;
+          case CONN_SEC_SERVERAUTH:
+            ret |= net_sock_setopt(socket, "tls_server_name", (void *) CloudBroker_HostName, strlen(CloudBroker_HostName) + 1);
+            ret |= net_sock_setopt(socket, "tls_ca_certs",    (void *) ca_cert,                 strlen(ca_cert) + 1);
+            break;
+          case CONN_SEC_NONE:
+            break;
+          default:
+            msg_error("Invalid connection security mode. - %d\n", connection_security);
+        }
+#endif
+        ret |= net_sock_setopt(socket, "sock_noblocking", NULL, 0);
+        if (ret != NET_OK)
+		{
+        	printf("Could not retrieve the security connection settings and set the socket options.\n");
+        	while(1);
+		}
+		else {
+
+
+			ret = net_sock_open(socket, MQTT_Config.HostName, atoi(CloudBroker_Port), 0);
+			if (ret != NET_OK)
+			{
+				printf("\n\rCould not open the socket.");
+				while(1);
+			}
+			else {
+#ifdef USE_MBED_TLS
+				printf("\r\nTLS connection established to MQTT Broker Server\r\n\n");
+#else
+				printf("\r\nConnection established to MQTT Broker Server\r\n\n");
+#endif
+				HAL_Delay(1000);
+			}
+
+			network.my_socket = socket;
+			network.mqttread = (network_rd);
+			network.mqttwrite = (network_wr);
+
+			MQTTClientInit(client, &network, MQTT_CMD_TIMEOUT, mqtt_send_buffer, MQTT_SEND_BUFFER_SIZE,
+					mqtt_read_buffer, MQTT_READ_BUFFER_SIZE);
+
+			/* MQTT connect */
+			options.clientID.cstring = MQTT_Config.MQClientId;
+			options.username.cstring = MQTT_Config.MQUserName;
+			options.password.cstring = MQTT_Config.MQUserPwd;
+
+			HAL_Delay(1000);
+
+			printf("Connecting client to MQTT Broker\r\n\n");
+			ret = MQTTConnect(client, &options);
+			if (ret != 0)
+			{
+				printf("\n\rMQTTConnect() failed: %ld\n", ret);
+				printf("Check MQTT client credential settings.\r\n");
+				while(1);
+			}
+			else
+			{
+				printf("\n\rClient Connected to MQTT Broker\r\n");
+				HAL_Delay(1000);
+			}
+		}
+        HAL_Delay(1000);
+	}
+}
