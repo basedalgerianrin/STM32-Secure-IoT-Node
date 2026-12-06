@@ -1,28 +1,32 @@
 /***************************************************************************************************
 * userApp.c
 *
-*  Created on: Oct 3, 2025
-*  Author: Niall.OKeeffe@atu.ie
+*  Template: Oct 3, 2025, Niall.OKeeffe@atu.ie (MQTT demo application)
+*  Modified: Nov-Dec 2026, Sami Hammar - Secure IoT Node (Embedded Systems mini-project)
 *
-* Demo application to connect to a cloud based MQTT broker
-* Data communication is un-encrypted using port 1883
+* PROJECT DESCRIPTION
+* A B-L475E-IOT01A1 board that sends signed sensor data to Adafruit IO over MQTT and
+* treats everything it receives from the cloud as untrusted. Telemetry is signed with
+* HMAC-SHA256 plus a counter and session id, so replayed or forged messages are rejected.
+* Dashboard commands pass an allowlist, range check and rate limit before they act, and
+* the accelerometer raises a latched tamper alarm if the armed board is moved.
+* Data communication is un-encrypted using port 1883 (TLS on 8883 is future work).
 *
 * Before running the code: -
 * 1. open /Core/Inc/WiFi_Credentials.h and enter WiFi access point SSID and password
 * 2. open /Core/Inc/CloudBrokerCredentials.h and enter your broker credentials
-* 3. Change the publish topic in the userApp() while(1) loop
-* 4. Change the subscribe topic in the userApp() function
-* 5. Change the subscribe topic in the subscribeMessageHandler() function
-*
+* 3. open /Core/Inc/SecretKey.h and enter the HMAC key
+* 4. create the six feeds in Adafruit IO (names in userApp(), below)
 *
 * Application Functionality
 * 1. Fetches the epoch time from st.com and uses it to start the RTC with a 1-second wake-up interrupt
-* 2. Connects to wireless access point and then to cloud DNS
-* 3. Connects to MQTT broker
-* 4. Subscribes to a single topic
-* 5. Prints date and time every second
-* 6. Publishes to a topic every time button is pressed
-* 7. Subscribe callback function runs every time a publish message is received from the broker
+* 2. Connects to wireless access point, then to the Adafruit IO MQTT broker
+* 3. Publishes: secure-telemetry (signed), verified-temp, security-events, tamper-state
+* 4. Subscribes: secure-telemetry (board verifies its own feed), device-control, led-brightness
+* 5. Every 10 s (or on blue button press, EXTI) publishes a signed temperature (HTS221, I2C2)
+* 6. device-control: ARM / DISARM / LOCKDOWN; led-brightness: 0-100 % PWM on LED1 (TIM2_CH1)
+* 7. TIM6 interrupt every 100 ms polls the accelerometer (LSM6DSL) for tamper detection
+* 8. Every rejected message or attack is logged to PuTTY (UART1) and the security-events feed
 ********************************************************************************************************
  *
  */
