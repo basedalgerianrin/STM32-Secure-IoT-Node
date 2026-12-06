@@ -30,6 +30,7 @@
 #include "main.h"
 #include "userApp.h"
 #include "security.h"
+#include "control.h"
 #include "stm32l475e_iot01_tsensor.h"
 #include "stm32l475e_iot01_accelero.h"
 #include <stdio.h>
@@ -37,9 +38,11 @@
 #include <string.h>
 
 #define PUBLISH_INTERVAL_S 10	//Adafruit IO free tier allows ~30 messages/minute
+#define EVENT_MIN_GAP_S    4	//security-events throttle: max 15/min, keeps us under 30/min total
 
 extern UART_HandleTypeDef huart1;
 extern RNG_HandleTypeDef hrng;
+extern TIM_HandleTypeDef htim2;	//PWM for LED1 brightness (PA5, TIM2_CH1)
 extern int network_wr(Network* n, unsigned char* buffer, int len, int timeout_ms);
 extern int network_rd(Network* n, unsigned char* buffer, int len, int timeout_ms);
 extern int net_if_init(void * if_ctxt);
@@ -54,6 +57,22 @@ static uint8_t secondsCount = 0;
 static char topicTelemetry[MQTT_TOPIC_BUFFER_SIZE];	//signed messages (text feed)
 static char topicVerified[MQTT_TOPIC_BUFFER_SIZE];	//only authentic values (number feed -> gauge)
 static char topicEvents[MQTT_TOPIC_BUFFER_SIZE];	//security log (text feed -> stream block)
+static char topicTamper[MQTT_TOPIC_BUFFER_SIZE];	//1 = tamper alarm, 0 = clear
+static char topicControl[MQTT_TOPIC_BUFFER_SIZE];	//dashboard buttons: ARM / DISARM / LOCKDOWN
+static char topicBrightness[MQTT_TOPIC_BUFFER_SIZE];	//dashboard slider: 0-100
+
+//Seconds since the RTC started (used by the rate limiter and event throttle)
+static volatile uint32_t uptimeSeconds = 0;
+
+//Dashboard messages, copied by the MQTT callback, handled in the main loop
+static volatile uint8_t controlPending = 0, brightnessPending = 0;
+static char controlMsg[CTL_MAX_LEN + 1], brightnessMsg[CTL_MAX_LEN + 1];
+static size_t controlLen, brightnessLen;	//length the SENDER claimed (may be > CTL_MAX_LEN)
+
+static ctl_rate_t rateLimiter;	//shared by both control feeds
+static uint8_t lockdown = 0;
+static uint32_t lastEventTime = 0;
+static uint8_t eventSent = 0;
 
 //Result of the last verification, handed from the callback to the main loop
 static volatile uint8_t verifyPending = 0;
@@ -84,6 +103,7 @@ typedef struct {
  ------------------------------------------------------------------*/
 void HAL_RTCEx_WakeUpTimerEventCallback (RTC_HandleTypeDef * hrtc) {
 	timeDisplay = 1;
+	uptimeSeconds++;
 	if (++secondsCount >= PUBLISH_INTERVAL_S) {
 		secondsCount = 0;
 		publishTemperature = 1;
@@ -146,6 +166,22 @@ void subscribeMessageHandler(MessageData* data)
 		lastResult = sec_verify(mqtt_msg, msgLen, &lastVerifiedTemp);
 		verifyPending = 1;
 	}
+	else if (strcmp(mqtt_topic, topicControl) == 0) {
+		//Copy at most CTL_MAX_LEN bytes, but remember the real length so
+		//ctl_parse_command can reject oversized messages
+		size_t n = (msgLen > CTL_MAX_LEN) ? CTL_MAX_LEN : msgLen;
+		memcpy(controlMsg, mqtt_msg, n);
+		controlMsg[n] = '\0';
+		controlLen = data->message->payloadlen;
+		controlPending = 1;
+	}
+	else if (strcmp(mqtt_topic, topicBrightness) == 0) {
+		size_t n = (msgLen > CTL_MAX_LEN) ? CTL_MAX_LEN : msgLen;
+		memcpy(brightnessMsg, mqtt_msg, n);
+		brightnessMsg[n] = '\0';
+		brightnessLen = data->message->payloadlen;
+		brightnessPending = 1;
+	}
 }
 
 
@@ -164,9 +200,63 @@ static void publishString(MQTTClient *client, const char *topic, const char *tex
 	}
 }
 
+/*--------------------------------------------------------------------------
+ * Log a security event: always to PuTTY, to the cloud at most once every
+ * EVENT_MIN_GAP_S seconds (Adafruit IO free tier: 30 messages/minute)
+ --------------------------------------------------------------------------*/
+static void publishEvent(MQTTClient *client, const char *text)
+{
+	printf("SECURITY EVENT: %s\r\n", text);
+	if (eventSent && (uint32_t)(uptimeSeconds - lastEventTime) < EVENT_MIN_GAP_S) {
+		printf("(not sent to cloud: event throttle)\r\n");
+		return;
+	}
+	eventSent = 1;
+	lastEventTime = uptimeSeconds;
+	publishString(client, topicEvents, text);
+}
+
+/*--------------------------------------------------------------------------
+ * Subscribe to one topic and report the result
+ --------------------------------------------------------------------------*/
+static void subscribeTopic(MQTTClient *client, char *topic)
+{
+	int32_t ret = MQTTSubscribe(client, topic, QOS0, (subscribeMessageHandler));
+	if (ret != MQSUCCESS) {
+		printf("\n\rSubscribe to %s failed: %ld\r\n", topic, ret);
+	}
+	else {
+		printf("\n\rSubscribed to %s\r\n", topic);
+		MQTTYield(client, 500);
+	}
+}
+
+/*--------------------------------------------------------------------------
+ * Carry out a command that already passed validation and the rate limit
+ --------------------------------------------------------------------------*/
+static void applyCommand(MQTTClient *client, ctl_cmd_t cmd)
+{
+	switch (cmd) {
+	case CMD_ARM:
+		publishEvent(client, "ARMED");
+		break;
+	case CMD_DISARM:
+		lockdown = 0;
+		HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+		publishEvent(client, "DISARMED");
+		break;
+	case CMD_LOCKDOWN:
+		lockdown = 1;
+		HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
+		publishEvent(client, "LOCKDOWN - brightness control frozen");
+		break;
+	}
+}
+
 void userApp() {
 	char signedMsg[SEC_MAX_MSG_LEN];
 	char textBuf[64];
+	char rejected[CTL_MAX_LEN + 1];
 	int32_t tempTenths;
 	uint32_t sessionId;
 	int32_t ret;
@@ -197,26 +287,31 @@ void userApp() {
 	sec_init(sessionId);
 	printf("Security session id: %08lX\r\n", (unsigned long)sessionId);
 
-	//Feed keys - create these three feeds in Adafruit IO first
+	//Feed keys - create these six feeds in Adafruit IO first
 	snprintf(topicTelemetry, sizeof(topicTelemetry), "%s/feeds/secure-telemetry", CloudBroker_Username);
 	snprintf(topicVerified, sizeof(topicVerified), "%s/feeds/verified-temp", CloudBroker_Username);
 	snprintf(topicEvents, sizeof(topicEvents), "%s/feeds/security-events", CloudBroker_Username);
+	snprintf(topicTamper, sizeof(topicTamper), "%s/feeds/tamper-state", CloudBroker_Username);
+	snprintf(topicControl, sizeof(topicControl), "%s/feeds/device-control", CloudBroker_Username);
+	snprintf(topicBrightness, sizeof(topicBrightness), "%s/feeds/led-brightness", CloudBroker_Username);
 
-	//Connect to Adafriot IO MQTT broker
+	//LED1 brightness by PWM: 1 kHz, CCR1 0..1000 = 0..100 %, start off
+	HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
+	__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 0);
+
+	//Connect to Adafruit IO MQTT broker
 	brokerConnect(&client);
 
-	//Subscribe to our own telemetry feed: the board acts as the verifier,
-	//so anything posted to this feed (by us OR an attacker) gets checked
-	ret = MQTTSubscribe(&client, topicTelemetry, QOS0, (subscribeMessageHandler));
-	if (ret != MQSUCCESS) {
-		printf("\n\rSubscribe failed: %ld\r\n", ret);
-	}
-	else {
-		printf("\n\rSubscribed to %s\r\n", topicTelemetry);
-		ret = MQTTYield(&client, 500);
-	}
+	//Telemetry: the board verifies anything posted here (by us OR an attacker)
+	subscribeTopic(&client, topicTelemetry);
+	subscribeTopic(&client, topicControl);
+	subscribeTopic(&client, topicBrightness);
 	HAL_Delay(1000);
-	publishString(&client, topicEvents, "Device booted - new security session");
+
+	//BOOT event: an unexpected reboot (e.g. someone cut the power) shows on the dashboard
+	snprintf(textBuf, sizeof(textBuf), "BOOT session=%08lX", (unsigned long)sessionId);
+	publishEvent(&client, textBuf);
+	publishString(&client, topicTamper, "0");
 
 
 	while(1) {
@@ -265,11 +360,57 @@ void userApp() {
 			}
 			else {
 				//Attack detected: log it and flash the LED
-				publishString(&client, topicEvents, sec_result_str(lastResult));
+				publishEvent(&client, sec_result_str(lastResult));
 				for (int i = 0; i < 6; i++) {
 					HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
 					HAL_Delay(100);
 				}
+			}
+		}
+
+		/*
+		 * Dashboard button: validate -> rate limit -> act (or log the rejection)
+		 */
+		if (controlPending) {
+			ctl_cmd_t cmd;
+			ctl_result_t r;
+			controlPending = 0;
+
+			r = ctl_parse_command(controlMsg, controlLen, &cmd);
+			if (r == CTL_OK && !ctl_rate_allow(&rateLimiter, uptimeSeconds)) r = CTL_RATE;
+
+			if (r == CTL_OK) {
+				applyCommand(&client, cmd);
+			}
+			else {
+				ctl_sanitize(controlMsg, (controlLen > CTL_MAX_LEN) ? CTL_MAX_LEN : controlLen,
+				             rejected, sizeof(rejected));
+				snprintf(textBuf, sizeof(textBuf), "REJECT cmd '%s': %s", rejected, ctl_result_str(r));
+				publishEvent(&client, textBuf);
+			}
+		}
+
+		/*
+		 * Dashboard slider: validate -> lockdown check -> rate limit -> set PWM duty
+		 */
+		if (brightnessPending) {
+			uint8_t percent;
+			ctl_result_t r;
+			brightnessPending = 0;
+
+			r = ctl_parse_brightness(brightnessMsg, brightnessLen, &percent);
+			if (r == CTL_OK && lockdown) r = CTL_LOCKED;
+			if (r == CTL_OK && !ctl_rate_allow(&rateLimiter, uptimeSeconds)) r = CTL_RATE;
+
+			if (r == CTL_OK) {
+				__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, percent * 10);	//0..1000
+				printf("LED1 brightness %u%%\r\n", percent);
+			}
+			else {
+				ctl_sanitize(brightnessMsg, (brightnessLen > CTL_MAX_LEN) ? CTL_MAX_LEN : brightnessLen,
+				             rejected, sizeof(rejected));
+				snprintf(textBuf, sizeof(textBuf), "REJECT brightness '%s': %s", rejected, ctl_result_str(r));
+				publishEvent(&client, textBuf);
 			}
 		}
 
