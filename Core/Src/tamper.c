@@ -1,5 +1,7 @@
 /*
- * tamper.c - see tamper.h
+ * tamper.c
+ *
+ *  Tamper alarm logic (see tamper.h)
  */
 #include "tamper.h"
 
@@ -25,13 +27,13 @@ int tamper_update(tamper_t *t, const int16_t xyz[3])
 	if (!t->armed || t->tripped) return 0;
 
 	for (int i = 0; i < 3; i++) {
-		int32_t diff = (int32_t)xyz[i] - t->ref[i];   /* 32-bit: int16 subtraction could overflow */
+		int32_t diff = (int32_t)xyz[i] - t->ref[i];   // 32-bit so it can't overflow
 		if (diff < 0) diff = -diff;
 		if (diff > TAMPER_THRESHOLD_MG) moved = 1;
 	}
 
 	if (moved) t->over++;
-	else       t->over = 0;          /* must be IN A ROW */
+	else       t->over = 0;          // must be in a row
 
 	if (t->over >= TAMPER_CONSECUTIVE) {
 		t->tripped = 1;

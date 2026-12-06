@@ -1,19 +1,18 @@
 /*
  * security.c
  *
- * Signed telemetry with replay protection - see security.h for the format.
- * Self-contained HMAC-SHA256 (FIPS 180-4 / RFC 2104) - no mbedTLS needed.
- * Done in software because the STM32L475 has no hash hardware.
+ *  Signed messages with replay protection (see security.h)
+ *  HMAC-SHA256 written in software, the STM32L475 has no hash hardware
  */
 
 #include "security.h"
-#include "SecretKey.h"      /* defines SECRET_KEY - keep this file out of git */
+#include "SecretKey.h"      // SECRET_KEY, never upload this file
 #include <stdio.h>
 #include <string.h>
 
-static uint32_t s_session;          /* this boot's random session id */
-static uint32_t s_tx_counter;       /* last counter we sent */
-static uint32_t s_last_rx_counter;  /* highest valid counter we accepted */
+static uint32_t s_session;          // random session id
+static uint32_t s_tx_counter;       // last counter sent
+static uint32_t s_last_rx_counter;  // last counter accepted
 
 void sec_init(uint32_t session_id)
 {
@@ -22,7 +21,7 @@ void sec_init(uint32_t session_id)
 	s_last_rx_counter = 0;
 }
 
-/* ---------------- SHA-256 ---------------- */
+// SHA-256
 typedef struct {
 	uint32_t state[8];
 	uint64_t bitlen;
@@ -107,7 +106,7 @@ static void sha256_final(sha256_ctx *c, uint8_t out[32])
 	}
 }
 
-/* ---------------- HMAC-SHA256 (RFC 2104) ---------------- */
+// HMAC-SHA256
 static void hmac_sha256(const uint8_t *key, size_t keylen,
                         const uint8_t *msg, size_t msglen, uint8_t out[32])
 {
@@ -115,25 +114,25 @@ static void hmac_sha256(const uint8_t *key, size_t keylen,
 	sha256_ctx c;
 
 	memset(k, 0, sizeof(k));
-	if (keylen > 64) {                       /* long keys are hashed first */
+	if (keylen > 64) {                       // long key: hash it first
 		sha256_init(&c); sha256_update(&c, key, keylen); sha256_final(&c, k);
 	} else {
 		memcpy(k, key, keylen);
 	}
 
-	for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;   /* inner hash */
+	for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x36;   // inner hash
 	sha256_init(&c); sha256_update(&c, pad, 64); sha256_update(&c, msg, msglen);
 	sha256_final(&c, inner);
 
-	for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;   /* outer hash */
+	for (int i = 0; i < 64; i++) pad[i] = k[i] ^ 0x5c;   // outer hash
 	sha256_init(&c); sha256_update(&c, pad, 64); sha256_update(&c, inner, 32);
 	sha256_final(&c, out);
 
-	memset(k, 0, sizeof(k));                 /* wipe key material from the stack */
+	memset(k, 0, sizeof(k));                 // clear the key from memory
 	memset(pad, 0, sizeof(pad));
 }
 
-/* HMAC-SHA256 of msg, written as 64 lowercase hex chars + '\0' */
+// HMAC-SHA256 of msg as 64 hex characters
 static int hmac_hex(const char *msg, size_t len, char out_hex[65])
 {
 	uint8_t mac[32];
@@ -147,8 +146,7 @@ static int hmac_hex(const char *msg, size_t len, char out_hex[65])
 	return 0;
 }
 
-/* Constant-time compare: takes the same time whether the first or last
- * character differs, so an attacker can't guess the MAC byte by byte. */
+// Compare in constant time, so the signature can't be guessed byte by byte
 static int ct_equal(const char *a, const char *b, size_t n)
 {
 	uint8_t diff = 0;
@@ -184,23 +182,23 @@ sec_result_t sec_verify(const char *msg, size_t len, int32_t *temp_tenths)
 	long t;
 	unsigned long c, s;
 
-	/* 1. Size check before touching anything */
+	// 1. Check the size first
 	if (len == 0 || len >= sizeof(buf)) return SEC_BAD_FORMAT;
 	memcpy(buf, msg, len);
 	buf[len] = '\0';
 
-	/* 2. Split into signed part and signature */
+	// 2. Split message and signature
 	h = strstr(buf, ";h=");
 	if (h == NULL || strlen(h + 3) != 64) return SEC_BAD_FORMAT;
 
-	/* 3. Check the signature BEFORE trusting any field */
+	// 3. Check the signature before using anything
 	if (hmac_hex(buf, (size_t)(h - buf), expected) != 0) return SEC_BAD_FORMAT;
 	if (!ct_equal(expected, h + 3, 64)) return SEC_BAD_MAC;
 
-	/* 4. Signature is genuine - now parse the fields */
+	// 4. Signature OK, read the fields
 	if (sscanf(buf, "t=%ld;c=%lu;s=%lx", &t, &c, &s) != 3) return SEC_BAD_FORMAT;
 
-	/* 5. Freshness checks */
+	// 5. Check session and counter
 	if ((uint32_t)s != s_session) return SEC_WRONG_SESSION;
 	if ((uint32_t)c <= s_last_rx_counter) return SEC_REPLAY;
 

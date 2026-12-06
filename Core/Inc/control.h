@@ -1,7 +1,8 @@
 /*
- * control.h - validation of commands arriving from the cloud dashboard.
- * Pure C (no HAL) so it can be unit-tested on a laptop.
- * Rule: anything not explicitly allowed is rejected (allowlist).
+ * control.h
+ *
+ *  Checks commands from the dashboard before the board uses them
+ *  No HAL code, so it can be tested on the laptop
  */
 #ifndef CONTROL_H
 #define CONTROL_H
@@ -9,9 +10,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define CTL_MAX_LEN      16   /* longest message we will even look at */
-#define CTL_RATE_MAX     5    /* commands allowed ...                 */
-#define CTL_RATE_WINDOW  10   /* ... per this many seconds            */
+#define CTL_MAX_LEN      16   // longest message allowed
+#define CTL_RATE_MAX     5    // max commands
+#define CTL_RATE_WINDOW  10   // per 10 seconds
 
 typedef enum { CMD_ARM, CMD_DISARM, CMD_LOCKDOWN } ctl_cmd_t;
 
@@ -25,19 +26,19 @@ typedef enum {
 } ctl_result_t;
 
 typedef struct {
-	uint32_t windowStart;  /* second the current window began */
-	uint8_t  count;        /* commands accepted in this window */
-	uint8_t  started;      /* 0 until the first command */
+	uint32_t windowStart;  // when the current window started
+	uint8_t  count;        // commands in this window
+	uint8_t  started;      // 0 until the first command
 } ctl_rate_t;
 
-/* len is the length the SENDER claimed; it is checked before msg is read */
+// len = length the sender claimed, checked first
 ctl_result_t ctl_parse_command(const char *msg, size_t len, ctl_cmd_t *cmd);
 ctl_result_t ctl_parse_brightness(const char *msg, size_t len, uint8_t *percent);
 
-/* returns 1 if allowed, 0 if the limit is exceeded */
+// 1 = allowed, 0 = over the limit
 int ctl_rate_allow(ctl_rate_t *r, uint32_t nowSeconds);
 
-/* copy untrusted text for logging: max CTL_MAX_LEN chars, non-printables -> '?' */
+// Make a safe copy of the message for the log
 void ctl_sanitize(const char *in, size_t len, char *out, size_t outSize);
 
 const char *ctl_result_str(ctl_result_t r);

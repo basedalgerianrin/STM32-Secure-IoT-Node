@@ -1,10 +1,12 @@
 /*
- * control.c - see control.h
+ * control.c
+ *
+ *  Command checks (see control.h)
  */
 #include "control.h"
 #include <string.h>
 
-/* exact match: same length AND same bytes (so "ARMX" or "arm" never match "ARM") */
+// Exact match only: "ARMX" or "arm" are not "ARM"
 static int matches(const char *msg, size_t len, const char *word)
 {
 	return len == strlen(word) && memcmp(msg, word, len) == 0;
@@ -12,7 +14,7 @@ static int matches(const char *msg, size_t len, const char *word)
 
 ctl_result_t ctl_parse_command(const char *msg, size_t len, ctl_cmd_t *cmd)
 {
-	if (len > CTL_MAX_LEN) return CTL_TOO_LONG;   /* checked first: never read past this */
+	if (len > CTL_MAX_LEN) return CTL_TOO_LONG;   // check length first
 
 	if (matches(msg, len, "ARM"))      { *cmd = CMD_ARM;      return CTL_OK; }
 	if (matches(msg, len, "DISARM"))   { *cmd = CMD_DISARM;   return CTL_OK; }
@@ -24,9 +26,9 @@ ctl_result_t ctl_parse_brightness(const char *msg, size_t len, uint8_t *percent)
 {
 	unsigned value = 0;
 
-	if (len < 1 || len > 3) return CTL_BAD_VALUE;  /* "0" .. "100" */
+	if (len < 1 || len > 3) return CTL_BAD_VALUE;  // "0" to "100"
 	for (size_t i = 0; i < len; i++) {
-		if (msg[i] < '0' || msg[i] > '9') return CTL_BAD_VALUE;  /* digits only: no '-', '.', spaces */
+		if (msg[i] < '0' || msg[i] > '9') return CTL_BAD_VALUE;  // digits only
 		value = value * 10 + (unsigned)(msg[i] - '0');
 	}
 	if (value > 100) return CTL_BAD_VALUE;
@@ -36,7 +38,7 @@ ctl_result_t ctl_parse_brightness(const char *msg, size_t len, uint8_t *percent)
 
 int ctl_rate_allow(ctl_rate_t *r, uint32_t nowSeconds)
 {
-	/* fixed window: start a new window when the old one is CTL_RATE_WINDOW seconds old */
+	// Start a new window every CTL_RATE_WINDOW seconds
 	if (!r->started || (uint32_t)(nowSeconds - r->windowStart) >= CTL_RATE_WINDOW) {
 		r->started = 1;
 		r->windowStart = nowSeconds;
@@ -53,7 +55,7 @@ void ctl_sanitize(const char *in, size_t len, char *out, size_t outSize)
 	if (n > CTL_MAX_LEN) n = CTL_MAX_LEN;
 	if (n > outSize - 1) n = outSize - 1;
 	for (size_t i = 0; i < n; i++) {
-		out[i] = (in[i] >= 32 && in[i] <= 126) ? in[i] : '?';  /* printable ASCII only */
+		out[i] = (in[i] >= 32 && in[i] <= 126) ? in[i] : '?';  // printable characters only
 	}
 	out[n] = '\0';
 }

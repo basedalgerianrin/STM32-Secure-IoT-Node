@@ -1,32 +1,32 @@
 /***************************************************************************************************
 * userApp.c
 *
-*  Template: Oct 3, 2025, Niall.OKeeffe@atu.ie (MQTT demo application)
-*  Modified: Nov-Dec 2026, Sami Hammar - Secure IoT Node (Embedded Systems mini-project)
+*  Based on the MQTT demo by Niall.OKeeffe@atu.ie (Oct 3, 2025)
+*  Modified by Sami Hammar (Nov-Dec 2026)
 *
-* PROJECT DESCRIPTION
-* A B-L475E-IOT01A1 board that sends signed sensor data to Adafruit IO over MQTT and
-* treats everything it receives from the cloud as untrusted. Telemetry is signed with
-* HMAC-SHA256 plus a counter and session id, so replayed or forged messages are rejected.
-* Dashboard commands pass an allowlist, range check and rate limit before they act, and
-* the accelerometer raises a latched tamper alarm if the armed board is moved.
-* Data communication is un-encrypted using port 1883 (TLS on 8883 is future work).
+* Secure IoT Node
+* The board sends signed temperature readings to Adafruit IO and checks
+* everything it gets from the cloud before using it.
+* - Signed messages (HMAC-SHA256 + counter) stop fake and replayed data
+* - Dashboard commands are checked (allowed list, range, rate limit)
+* - Alarm if the board is moved while ARMED (accelerometer)
+* - No encryption yet (port 1883)
 *
-* Before running the code: -
-* 1. open /Core/Inc/WiFi_Credentials.h and enter WiFi access point SSID and password
-* 2. open /Core/Inc/CloudBrokerCredentials.h and enter your broker credentials
-* 3. open /Core/Inc/SecretKey.h and enter the HMAC key
-* 4. create the six feeds in Adafruit IO (names in userApp(), below)
+* Before running the code:
+* 1. WiFi_Credentials.h: WiFi name and password
+* 2. CloudBrokerCredentials.h: Adafruit IO username and key
+* 3. SecretKey.h: HMAC key
+* 4. Create the six feeds in Adafruit IO
 *
-* Application Functionality
-* 1. Fetches the epoch time from st.com and uses it to start the RTC with a 1-second wake-up interrupt
-* 2. Connects to wireless access point, then to the Adafruit IO MQTT broker
-* 3. Publishes: secure-telemetry (signed), verified-temp, security-events, tamper-state
-* 4. Subscribes: secure-telemetry (board verifies its own feed), device-control, led-brightness
-* 5. Every 10 s (or on blue button press, EXTI) publishes a signed temperature (HTS221, I2C2)
-* 6. device-control: ARM / DISARM / LOCKDOWN; led-brightness: 0-100 % PWM on LED1 (TIM2_CH1)
-* 7. TIM6 interrupt every 100 ms polls the accelerometer (LSM6DSL) for tamper detection
-* 8. Every rejected message or attack is logged to PuTTY (UART1) and the security-events feed
+* What it does
+* 1. Gets the time from st.com and starts the RTC (1 second interrupt)
+* 2. Connects to WiFi and the Adafruit IO MQTT broker
+* 3. Publishes: secure-telemetry, verified-temp, security-events, tamper-state
+* 4. Subscribes: secure-telemetry, device-control, led-brightness
+* 5. Sends a signed temperature every 10 s or on button press
+* 6. Buttons: ARM / DISARM / LOCKDOWN, slider: LED1 brightness (PWM)
+* 7. TIM6 interrupt every 100 ms to check the accelerometer
+* 8. Rejected messages go to PuTTY and the security-events feed
 ********************************************************************************************************
  *
  */
@@ -42,13 +42,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PUBLISH_INTERVAL_S 10	//Adafruit IO free tier allows ~30 messages/minute
-#define EVENT_MIN_GAP_S    4	//security-events throttle: max 15/min, keeps us under 30/min total
+#define PUBLISH_INTERVAL_S 10	//Adafruit free limit: 30 messages/min
+#define EVENT_MIN_GAP_S    4	//min seconds between security events
 
 extern UART_HandleTypeDef huart1;
 extern RNG_HandleTypeDef hrng;
-extern TIM_HandleTypeDef htim2;	//PWM for LED1 brightness (PA5, TIM2_CH1)
-extern TIM_HandleTypeDef htim6;	//100 ms tick for tamper polling
+extern TIM_HandleTypeDef htim2;	//LED1 brightness PWM
+extern TIM_HandleTypeDef htim6;	//100 ms timer for tamper check
 extern int network_wr(Network* n, unsigned char* buffer, int len, int timeout_ms);
 extern int network_rd(Network* n, unsigned char* buffer, int len, int timeout_ms);
 extern int net_if_init(void * if_ctxt);
@@ -59,34 +59,34 @@ extern int wifi_net_if_init(void * if_ctxt);
 uint8_t timeDisplay = 0, publishTemperature = 0;
 static uint8_t secondsCount = 0;
 
-//Feed topics, built at start-up from your Adafruit IO username
-static char topicTelemetry[MQTT_TOPIC_BUFFER_SIZE];	//signed messages (text feed)
-static char topicVerified[MQTT_TOPIC_BUFFER_SIZE];	//only authentic values (number feed -> gauge)
-static char topicEvents[MQTT_TOPIC_BUFFER_SIZE];	//security log (text feed -> stream block)
+//Feed topics
+static char topicTelemetry[MQTT_TOPIC_BUFFER_SIZE];	//signed messages
+static char topicVerified[MQTT_TOPIC_BUFFER_SIZE];	//checked values for the gauge
+static char topicEvents[MQTT_TOPIC_BUFFER_SIZE];	//security log
 static char topicTamper[MQTT_TOPIC_BUFFER_SIZE];	//1 = tamper alarm, 0 = clear
 static char topicControl[MQTT_TOPIC_BUFFER_SIZE];	//dashboard buttons: ARM / DISARM / LOCKDOWN
 static char topicBrightness[MQTT_TOPIC_BUFFER_SIZE];	//dashboard slider: 0-100
 
-//Seconds since the RTC started (used by the rate limiter and event throttle)
+//Seconds since start-up
 static volatile uint32_t uptimeSeconds = 0;
 
-//Dashboard messages, copied by the MQTT callback, handled in the main loop
+//Messages from the dashboard
 static volatile uint8_t controlPending = 0, brightnessPending = 0;
 static char controlMsg[CTL_MAX_LEN + 1], brightnessMsg[CTL_MAX_LEN + 1];
-static size_t controlLen, brightnessLen;	//length the SENDER claimed (may be > CTL_MAX_LEN)
+static size_t controlLen, brightnessLen;	//real message length
 
-//One limiter PER FEED: slider spam must not use up the budget for DISARM/LOCKDOWN
+//Separate rate limit for buttons and slider
 static ctl_rate_t cmdLimiter, brightLimiter;
 static uint8_t lockdown = 0;
 static uint32_t lastEventTime = 0;
 static uint8_t eventSent = 0;
 
-//Tamper detection: TIM6 sets the flag, main loop reads the accelerometer
+//Tamper detection
 static volatile uint8_t tamperPoll = 0;
 static tamper_t tamper;
-static uint8_t accelOk = 0;	//0 = sensor failed at boot: ARM must be refused (fail closed)
+static uint8_t accelOk = 0;	//0 = accelerometer not working
 
-//Result of the last verification, handed from the callback to the main loop
+//Result of the last check
 static volatile uint8_t verifyPending = 0;
 static sec_result_t lastResult;
 static int32_t lastVerifiedTemp;
@@ -148,10 +148,7 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
   }
 }
 
-/*------------------------------------------------------------------
- * Timer callback - TIM6 runs every 100 ms
- * Only sets a flag: I2C reads are too slow for an interrupt
- ------------------------------------------------------------------*/
+//TIM6 interrupt every 100 ms, only sets a flag
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
 	if (htim->Instance == TIM6) {
@@ -169,11 +166,7 @@ void subscribeMessageHandler(MessageData* data)
 	size_t msgLen = data->message->payloadlen;
 	size_t topicLen = data->topicName->lenstring.len;
 
-	/*
-	 * SECURITY FIX: the original used payloadlen+1 (chosen by whoever sent the
-	 * message) as the snprintf size, which could write past mqtt_msg.
-	 * Clamp lengths to the buffer sizes and copy with memcpy instead.
-	 */
+	//Limit the length so a long message can't overflow mqtt_msg
 	if (msgLen >= sizeof(mqtt_msg)) msgLen = sizeof(mqtt_msg) - 1;
 	if (topicLen >= sizeof(mqtt_topic)) topicLen = sizeof(mqtt_topic) - 1;
 	memcpy(mqtt_msg, data->message->payload, msgLen);
@@ -184,20 +177,16 @@ void subscribeMessageHandler(MessageData* data)
 	printf("\r\nReceived on %s: %s\r\n", mqtt_topic, mqtt_msg);
 
 	if (strcmp(mqtt_topic, topicTelemetry) == 0) {
-		//Verify here, but publish the result from the main loop:
-		//publishing from inside an MQTT callback can corrupt the client's buffers
+		//Check here, publish from the main loop (not safe inside the callback)
 		lastResult = sec_verify(mqtt_msg, msgLen, &lastVerifiedTemp);
 		verifyPending = 1;
 	}
 	else if (strcmp(mqtt_topic, topicControl) == 0) {
-		//Adafruit momentary buttons must also send a value on release: "IDLE".
-		//Drop it HERE, not in the main loop: press + release can arrive in the
-		//same MQTTYield, and IDLE would overwrite the real command before it runs
+		//Ignore the IDLE sent when a button is released
 		if (data->message->payloadlen == 4 && memcmp(mqtt_msg, "IDLE", 4) == 0) {
 			return;
 		}
-		//Copy at most CTL_MAX_LEN bytes, but remember the real length so
-		//ctl_parse_command can reject oversized messages
+		//Copy the message, keep the real length for the length check
 		size_t n = (msgLen > CTL_MAX_LEN) ? CTL_MAX_LEN : msgLen;
 		memcpy(controlMsg, mqtt_msg, n);
 		controlMsg[n] = '\0';
@@ -214,9 +203,7 @@ void subscribeMessageHandler(MessageData* data)
 }
 
 
-/*--------------------------------------------------------------------------
- * Publish a text string to a topic (QoS 0)
- --------------------------------------------------------------------------*/
+//Publish text to a topic
 static void publishString(MQTTClient *client, const char *topic, const char *text)
 {
 	MQTTMessage msg;
@@ -229,15 +216,8 @@ static void publishString(MQTTClient *client, const char *topic, const char *tex
 	}
 }
 
-/*--------------------------------------------------------------------------
- * Log a security event: always to PuTTY, to the cloud at most once every
- * EVENT_MIN_GAP_S seconds (Adafruit IO free tier: 30 messages/minute)
- *
- * urgent = 1 skips the throttle, so flooding junk commands cannot hide it.
- * Only for events with their own limit: TAMPER (once per ARM), BOOT (once
- * per power-up), accepted commands (cmdLimiter: 5 per 10 s).
- * REJECTs and signature failures stay throttled (unlimited input).
- --------------------------------------------------------------------------*/
+//Log a security event to PuTTY and the cloud
+//urgent = 1 skips the 4 s limit (BOOT, TAMPER, ARM/DISARM/LOCKDOWN)
 static void publishEvent(MQTTClient *client, const char *text, uint8_t urgent)
 {
 	printf("SECURITY EVENT: %s\r\n", text);
@@ -250,9 +230,7 @@ static void publishEvent(MQTTClient *client, const char *text, uint8_t urgent)
 	publishString(client, topicEvents, text);
 }
 
-/*--------------------------------------------------------------------------
- * Flash LED2 three times (6 toggles = LED ends in the state it started in)
- --------------------------------------------------------------------------*/
+//Flash LED2 3 times, ends in the same state
 static void flashLed2(void)
 {
 	for (int i = 0; i < 6; i++) {
@@ -261,11 +239,7 @@ static void flashLed2(void)
 	}
 }
 
-/*--------------------------------------------------------------------------
- * Log a rejected dashboard message, e.g. "REJECT cmd 'rm -rf /': unknown"
- * ctl_sanitize cuts it to CTL_MAX_LEN and replaces unprintable bytes, so
- * an attacker cannot inject newlines or a huge string into our log
- --------------------------------------------------------------------------*/
+//Log a rejected message, e.g. REJECT cmd 'rm -rf /': unknown
 static void logReject(MQTTClient *client, const char *what, const char *msg, size_t len, ctl_result_t r)
 {
 	char clean[CTL_MAX_LEN + 1];
@@ -276,9 +250,7 @@ static void logReject(MQTTClient *client, const char *what, const char *msg, siz
 	publishEvent(client, text, 0);
 }
 
-/*--------------------------------------------------------------------------
- * Subscribe to one topic and report the result
- --------------------------------------------------------------------------*/
+//Subscribe to one topic
 static void subscribeTopic(MQTTClient *client, char *topic)
 {
 	int32_t ret = MQTTSubscribe(client, topic, QOS0, (subscribeMessageHandler));
@@ -291,24 +263,22 @@ static void subscribeTopic(MQTTClient *client, char *topic)
 	}
 }
 
-/*--------------------------------------------------------------------------
- * Carry out a command that already passed validation and the rate limit
- --------------------------------------------------------------------------*/
+//Run a command that passed all checks
 static void applyCommand(MQTTClient *client, ctl_cmd_t cmd)
 {
 	int16_t xyz[3];
 
 	switch (cmd) {
 	case CMD_ARM:
-		if (!accelOk) {	//never claim ARMED when the sensor is dead
+		if (!accelOk) {	//accelerometer not working
 			publishEvent(client, "ARM refused: tamper sensor fault", 1);
 			break;
 		}
-		if (tamper.tripped) {	//alarm latches: only DISARM may clear it
+		if (tamper.tripped) {	//alarm on, DISARM first
 			publishEvent(client, "ARM refused: alarm active, DISARM first", 1);
 			break;
 		}
-		BSP_ACCELERO_AccGetXYZ(xyz);	//current position becomes "normal"
+		BSP_ACCELERO_AccGetXYZ(xyz);	//save current position
 		tamper_arm(&tamper, xyz);
 		publishEvent(client, "ARMED", 1);
 		break;
@@ -349,19 +319,19 @@ void userApp() {
 	//LED off at initialisation
 	HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
 
-	//Real temperature sensor (HTS221) instead of rand()
+	//Temperature sensor (HTS221)
 	if (BSP_TSENSOR_Init() != TSENSOR_OK) {
 		printf("Temperature sensor init failed\r\n");
 	}
 
-	//Accelerometer (LSM6DSL, I2C2) for physical tamper detection
+	//Accelerometer (LSM6DSL)
 	accelOk = (BSP_ACCELERO_Init() == ACCELERO_OK);
 	if (!accelOk) {
 		printf("Accelerometer init failed\r\n");
 	}
 	HAL_TIM_Base_Start_IT(&htim6);	//100 ms interrupt
 
-	//New random session id every boot, from the hardware RNG (not rand())
+	//Random session id from the hardware RNG
 	if (HAL_RNG_GenerateRandomNumber(&hrng, &sessionId) != HAL_OK) {
 		printf("RNG failed - halting\r\n");
 		while(1);
@@ -369,7 +339,7 @@ void userApp() {
 	sec_init(sessionId);
 	printf("Security session id: %08lX\r\n", (unsigned long)sessionId);
 
-	//Feed keys - create these six feeds in Adafruit IO first
+	//Feed topics (create these feeds in Adafruit IO)
 	snprintf(topicTelemetry, sizeof(topicTelemetry), "%s/feeds/secure-telemetry", CloudBroker_Username);
 	snprintf(topicVerified, sizeof(topicVerified), "%s/feeds/verified-temp", CloudBroker_Username);
 	snprintf(topicEvents, sizeof(topicEvents), "%s/feeds/security-events", CloudBroker_Username);
@@ -377,31 +347,29 @@ void userApp() {
 	snprintf(topicControl, sizeof(topicControl), "%s/feeds/device-control", CloudBroker_Username);
 	snprintf(topicBrightness, sizeof(topicBrightness), "%s/feeds/led-brightness", CloudBroker_Username);
 
-	//LED1 brightness by PWM: 1 kHz, CCR1 0..1000 = 0..100 %, start off
+	//Start LED1 PWM, LED off
 	HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
 	__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 0);
 
 	//Connect to Adafruit IO MQTT broker
 	brokerConnect(&client);
 
-	//Telemetry: the board verifies anything posted here (by us OR an attacker)
+	//Subscribe to the feeds
 	subscribeTopic(&client, topicTelemetry);
 	subscribeTopic(&client, topicControl);
 	subscribeTopic(&client, topicBrightness);
 	HAL_Delay(1000);
 
-	//BOOT event: an unexpected reboot (e.g. someone cut the power) shows on the dashboard
+	//Log the reboot
 	snprintf(textBuf, sizeof(textBuf), "BOOT session=%08lX", (unsigned long)sessionId);
-	publishEvent(&client, textBuf, 1);	//urgent: a reboot must always reach the log
+	publishEvent(&client, textBuf, 1);	//urgent
 	publishString(&client, topicTamper, "0");
 
 
 	while(1) {
-		ret = MQTTYield(&client, 100);	//check for published messages from cloud - do not remove! (100 ms to keep up with tamper polling)
+		ret = MQTTYield(&client, 100);	//check for published messages from cloud - do not remove!
 
-		/*
-		 * Display date/time every second
-		 */
+		//Display date/time every second
 		if(timeDisplay) {
 			timeDisplay = 0;
 			HAL_RTC_GetTime(&hrtc, &sTime, RTC_FORMAT_BIN);
@@ -410,13 +378,10 @@ void userApp() {
 			printf("%s", timeBuffer);
 		}
 
-		/*
-		 * Every PUBLISH_INTERVAL_S seconds (or on button press):
-		 * read the real sensor, sign the reading, publish it
-		 */
+		//Every 10 s or on button press: read, sign and publish the temperature
 		if(publishTemperature) {
 			publishTemperature = 0;
-			tempTenths = (int32_t)(BSP_TSENSOR_ReadTemp() * 10.0f);	//e.g. 23.1C -> 231 (avoids %f)
+			tempTenths = (int32_t)(BSP_TSENSOR_ReadTemp() * 10.0f);	//23.1C -> 231
 
 			if (sec_sign(tempTenths, signedMsg, sizeof(signedMsg)) > 0) {
 				publishString(&client, topicTelemetry, signedMsg);
@@ -427,29 +392,25 @@ void userApp() {
 			}
 		}
 
-		/*
-		 * A message arrived on the telemetry feed and was verified
-		 */
+		//Telemetry message checked
 		if(verifyPending) {
 			verifyPending = 0;
 			printf("Verification: %s\r\n", sec_result_str(lastResult));
 
 			if (lastResult == SEC_OK) {
-				//Only authentic, fresh data reaches the dashboard gauge
+				//Only real data goes to the gauge
 				snprintf(textBuf, sizeof(textBuf), "%s%ld.%ld", (lastVerifiedTemp < 0) ? "-" : "",
 				         labs(lastVerifiedTemp) / 10, labs(lastVerifiedTemp) % 10);
 				publishString(&client, topicVerified, textBuf);
 			}
 			else {
-				//Attack detected: log it and flash the LED
+				//Attack: log it and flash LED2
 				publishEvent(&client, sec_result_str(lastResult), 0);
 				flashLed2();
 			}
 		}
 
-		/*
-		 * Dashboard button: validate -> rate limit -> act (or log the rejection)
-		 */
+		//Dashboard button: check, rate limit, run
 		if (controlPending) {
 			ctl_cmd_t cmd;
 			ctl_result_t r;
@@ -466,9 +427,7 @@ void userApp() {
 			}
 		}
 
-		/*
-		 * Dashboard slider: validate -> lockdown check -> rate limit -> set PWM duty
-		 */
+		//Dashboard slider: check, lockdown, rate limit, set PWM
 		if (brightnessPending) {
 			uint8_t percent;
 			ctl_result_t r;
@@ -487,9 +446,7 @@ void userApp() {
 			}
 		}
 
-		/*
-		 * Every 100 ms: read the accelerometer and check for tampering
-		 */
+		//Every 100 ms: check the accelerometer
 		if (tamperPoll) {
 			int16_t xyz[3];
 			tamperPoll = 0;
@@ -497,7 +454,7 @@ void userApp() {
 
 			if (tamper_update(&tamper, xyz)) {
 				snprintf(textBuf, sizeof(textBuf), "TAMPER x=%d y=%d z=%d", xyz[0], xyz[1], xyz[2]);
-				publishEvent(&client, textBuf, 1);	//urgent: never throttled
+				publishEvent(&client, textBuf, 1);	//urgent
 				publishString(&client, topicTamper, "1");
 				flashLed2();
 				HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);	//stays on until DISARM
