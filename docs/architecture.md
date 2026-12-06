@@ -4,7 +4,7 @@ Sami Hammar, Embedded Systems mini-project, Dec 2026
 
 ![Architecture diagram](architecture.png)
 
-(Made with `tools/diagram.py`, which writes `architecture.svg`. The PNG is a screenshot of the SVG.)
+Editable version: `architecture.drawio` (open in draw.io / diagrams.net). Made with `tools/diagram.py`, which writes `architecture.svg` and `architecture.drawio`; the PNG is a screenshot of the SVG.
 
 **Colours:** red = interrupt, blue = peripheral, grey = my code, green = MQTT feed, yellow = dashboard widget.
 Dashed red arrows: the interrupt only sets a flag, the main loop does the work.

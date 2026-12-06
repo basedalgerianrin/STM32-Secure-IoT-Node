@@ -4,9 +4,11 @@ C = {'irq': ('#fde2e1', '#c0392b'), 'per': ('#dbe9fb', '#2465b3'), 'sw': ('#ecec
      'feed': ('#ddf4e1', '#2e8b47'), 'dash': ('#fff4d6', '#b8860b'), 'att': ('#2b2b2b', '#000000')}
 G, P, R, K, A = '#2e8b47', '#7b3fb5', '#c0392b', '#555555', '#111111'
 boxes, lines = [], []
+shapes, edges, texts, rects = [], [], [], []   # same layout, kept for the draw.io export
 
 def box(x, y, w, h, kind, rows, r=6, size=14):
     f, s = C[kind]; tc = '#fff' if kind == 'att' else '#111'
+    shapes.append(dict(x=x, y=y, w=w, h=h, f=f, s=s, tc=tc, rows=rows, r=r, size=size))
     boxes.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{r}" fill="{f}" stroke="{s}" stroke-width="2"/>')
     y0 = y + h / 2 - (len(rows) - 1) * 9
     for i, t in enumerate(rows):
@@ -14,6 +16,7 @@ def box(x, y, w, h, kind, rows, r=6, size=14):
         boxes.append(f'<text x="{x + w / 2}" y="{y0 + i * 18 + 5}" text-anchor="middle" font-size="{size}" font-weight="{b}" fill="{tc}">{t}</text>')
 
 def line(pts, color, dash=False, label=None, at=None, anchor='middle'):
+    edges.append(dict(pts=pts, color=color, dash=dash, label=label, at=at, anchor=anchor))
     d = ' '.join(f'{x},{y}' for x, y in pts)
     da = ' stroke-dasharray="7,5"' if dash else ''
     m = {G: 'g', P: 'p', R: 'r', K: 'k', A: 'a'}[color]
@@ -23,6 +26,7 @@ def line(pts, color, dash=False, label=None, at=None, anchor='middle'):
         lines.append(f'<text x="{at[0]}" y="{at[1]}" text-anchor="{anchor}" font-size="12" font-weight="bold" fill="{color}" stroke="#fff" stroke-width="4" paint-order="stroke">{label}</text>')
 
 def text(x, y, t, size=14, bold=False, color='#111', anchor='start'):
+    texts.append(dict(x=x, y=y, t=t, size=size, bold=bold, color=color, anchor=anchor))
     boxes.append(f'<text x="{x}" y="{y}" text-anchor="{anchor}" font-size="{size}" font-weight="{"bold" if bold else "normal"}" fill="{color}">{t}</text>')
 
 W, H = 1500, 960
@@ -32,12 +36,12 @@ FX, FW = 820, 240     # feeds
 DX, DW = 1140, 320    # dashboard widgets
 
 # containers
-boxes.append('<rect x="20" y="60" width="740" height="800" rx="10" fill="#fafafa" stroke="#888" stroke-width="2"/>')
+rects.append((20, 60, 740, 800, '#fafafa', '#888888', 10)); boxes.append('<rect x="20" y="60" width="740" height="800" rx="10" fill="#fafafa" stroke="#888" stroke-width="2"/>')
 text(40, 88, 'B-L475E-IOT01A1 board (STM32L475VG)', 17, True)
-boxes.append('<rect x="800" y="60" width="280" height="800" rx="10" fill="#f3fbf4" stroke="#2e8b47" stroke-width="2"/>')
+rects.append((800, 60, 280, 800, '#f3fbf4', '#2e8b47', 10)); boxes.append('<rect x="800" y="60" width="280" height="800" rx="10" fill="#f3fbf4" stroke="#2e8b47" stroke-width="2"/>')
 text(940, 88, 'Adafruit IO MQTT broker', 17, True, anchor='middle')
 text(940, 106, 'io.adafruit.com, port 1883', 13, color='#444', anchor='middle')
-boxes.append('<rect x="1120" y="60" width="360" height="800" rx="10" fill="#fffbef" stroke="#b8860b" stroke-width="2"/>')
+rects.append((1120, 60, 360, 800, '#fffbef', '#b8860b', 10)); boxes.append('<rect x="1120" y="60" width="360" height="800" rx="10" fill="#fffbef" stroke="#b8860b" stroke-width="2"/>')
 text(1300, 88, 'Adafruit IO dashboard', 17, True, anchor='middle')
 
 # WiFi strip: all MQTT traffic passes through it
@@ -93,7 +97,7 @@ line([(820, 212), (560, 212), (560, 360), (520, 360)], P, False, 'SUBSCRIBE', (7
 line([(520, 395), (575, 395), (575, 330), (820, 330)], G, False, 'PUBLISH', (780, 323), 'end')
 line([(520, 428), (820, 428)], G, False, 'PUBLISH attack', (780, 421), 'end')
 line([(520, 545), (580, 545), (580, 448), (820, 448)], G, False, 'PUBLISH alarm', (780, 441), 'end')
-line([(520, 590), (820, 590)], G, False, 'PUBLISH 1 / 0', (780, 583), 'end')
+line([(520, 570), (820, 570)], G, False, 'PUBLISH 1 / 0', (780, 563), 'end')
 line([(520, 675), (590, 675), (590, 468), (820, 468)], G, False, 'PUBLISH accepted / rejected', (780, 485), 'end')
 line([(820, 690), (520, 690)], P, False, 'SUBSCRIBE', (780, 683), 'end')
 line([(820, 770), (560, 770), (560, 760), (520, 760)], P, False, 'SUBSCRIBE', (780, 763), 'end')
@@ -119,6 +123,7 @@ text(400, 36, 'Sami Hammar, Embedded Systems mini-project, Dec 2026', 15, color=
 lx = 40
 for kind, t in [('irq', 'interrupt'), ('per', 'peripheral'), ('sw', 'my code'), ('feed', 'MQTT feed'), ('dash', 'dashboard widget')]:
     f, s = C[kind]
+    rects.append((lx, 888, 22, 16, f, s, 3))
     boxes.append(f'<rect x="{lx}" y="888" width="22" height="16" rx="3" fill="{f}" stroke="{s}" stroke-width="2"/>')
     text(lx + 30, 901, t, 13); lx += 140
 text(40, 935, 'Dashed red = interrupt only sets a flag, the main loop does the work.  Green = publish, purple = subscribe.', 13, color='#333')
@@ -134,3 +139,6 @@ rest = boxes[9:]
 svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" font-family="Segoe UI, Arial, sans-serif">'
        f'<defs>{marks}</defs><rect width="{W}" height="{H}" fill="#fff"/>' + ''.join(cont) + ''.join(rest) + ''.join(lines) + '</svg>')
 open(sys.argv[1], 'w').write(svg)
+if len(sys.argv) > 2:
+    import drawio_export
+    open(sys.argv[2], 'w').write(drawio_export.build(W, H, rects, shapes, edges, texts))
