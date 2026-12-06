@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "control.h"
+#include "tamper.h"
 
 static int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { printf("FAIL line %d: %s\n", __LINE__, #cond); failures++; } } while (0)
@@ -59,12 +60,43 @@ static void test_sanitize(void)
 	CHECK(strcmp(out, "0123456789ABCDEF") == 0);                       /* truncated to 16 */
 }
 
+static void test_tamper(void)
+{
+	tamper_t t;
+	const int16_t flat[3]   = {0, 0, 1000};      /* lying on the desk */
+	const int16_t bump[3]   = {500, 0, 1000};    /* big jolt */
+	const int16_t small[3]  = {200, 0, 1000};    /* under threshold */
+	const int16_t tilted[3] = {0, 700, 700};     /* picked up and tilted */
+
+	memset(&t, 0, sizeof(t));
+	CHECK(tamper_update(&t, bump) == 0);         /* not armed: ignored */
+
+	tamper_arm(&t, flat);
+	CHECK(tamper_update(&t, small) == 0);        /* below 300 mg */
+	CHECK(tamper_update(&t, bump) == 0);         /* 1 reading over: not yet */
+	CHECK(tamper_update(&t, flat) == 0);         /* back to normal resets the count */
+	CHECK(tamper_update(&t, bump) == 0);
+	CHECK(tamper_update(&t, flat) == 0);         /* single bumps never trip */
+
+	CHECK(tamper_update(&t, tilted) == 0);
+	CHECK(tamper_update(&t, tilted) == 1);       /* 2 in a row: TAMPER */
+	CHECK(t.tripped == 1);
+	CHECK(tamper_update(&t, tilted) == 0);       /* reported once only */
+	CHECK(tamper_update(&t, flat) == 0);
+	CHECK(t.tripped == 1);                       /* latched: putting it back does not clear */
+
+	tamper_disarm(&t);
+	CHECK(t.tripped == 0 && t.armed == 0);
+	CHECK(tamper_update(&t, tilted) == 0);       /* disarmed: ignored */
+}
+
 int main(void)
 {
 	test_commands();
 	test_brightness();
 	test_rate();
 	test_sanitize();
+	test_tamper();
 	if (failures == 0) printf("ALL TESTS PASSED\n");
 	return failures ? 1 : 0;
 }
