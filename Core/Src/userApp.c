@@ -80,6 +80,7 @@ static uint8_t eventSent = 0;
 //Tamper detection: TIM6 sets the flag, main loop reads the accelerometer
 static volatile uint8_t tamperPoll = 0;
 static tamper_t tamper;
+static uint8_t accelOk = 0;	//0 = sensor failed at boot: ARM must be refused (fail closed)
 
 //Result of the last verification, handed from the callback to the main loop
 static volatile uint8_t verifyPending = 0;
@@ -185,6 +186,12 @@ void subscribeMessageHandler(MessageData* data)
 		verifyPending = 1;
 	}
 	else if (strcmp(mqtt_topic, topicControl) == 0) {
+		//Adafruit momentary buttons must also send a value on release: "IDLE".
+		//Drop it HERE, not in the main loop: press + release can arrive in the
+		//same MQTTYield, and IDLE would overwrite the real command before it runs
+		if (data->message->payloadlen == 4 && memcmp(mqtt_msg, "IDLE", 4) == 0) {
+			return;
+		}
 		//Copy at most CTL_MAX_LEN bytes, but remember the real length so
 		//ctl_parse_command can reject oversized messages
 		size_t n = (msgLen > CTL_MAX_LEN) ? CTL_MAX_LEN : msgLen;
@@ -222,9 +229,10 @@ static void publishString(MQTTClient *client, const char *topic, const char *tex
  * Log a security event: always to PuTTY, to the cloud at most once every
  * EVENT_MIN_GAP_S seconds (Adafruit IO free tier: 30 messages/minute)
  *
- * urgent = 1 skips the throttle. Only for events an attacker cannot repeat
- * from the internet (TAMPER: once per ARM, BOOT: once per power-up), so
- * flooding junk commands can no longer hide them from the cloud log.
+ * urgent = 1 skips the throttle, so flooding junk commands cannot hide it.
+ * Only for events with their own limit: TAMPER (once per ARM), BOOT (once
+ * per power-up), accepted commands (cmdLimiter: 5 per 10 s).
+ * REJECTs and signature failures stay throttled (unlimited input).
  --------------------------------------------------------------------------*/
 static void publishEvent(MQTTClient *client, const char *text, uint8_t urgent)
 {
@@ -262,9 +270,17 @@ static void applyCommand(MQTTClient *client, ctl_cmd_t cmd)
 
 	switch (cmd) {
 	case CMD_ARM:
+		if (!accelOk) {	//never claim ARMED when the sensor is dead
+			publishEvent(client, "ARM refused: tamper sensor fault", 1);
+			break;
+		}
+		if (tamper.tripped) {	//alarm latches: only DISARM may clear it
+			publishEvent(client, "ARM refused: alarm active, DISARM first", 1);
+			break;
+		}
 		BSP_ACCELERO_AccGetXYZ(xyz);	//current position becomes "normal"
 		tamper_arm(&tamper, xyz);
-		publishEvent(client, "ARMED", 0);
+		publishEvent(client, "ARMED", 1);
 		break;
 	case CMD_DISARM:
 		if (tamper.tripped) {
@@ -273,12 +289,12 @@ static void applyCommand(MQTTClient *client, ctl_cmd_t cmd)
 		tamper_disarm(&tamper);
 		lockdown = 0;
 		HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
-		publishEvent(client, "DISARMED", 0);
+		publishEvent(client, "DISARMED", 1);
 		break;
 	case CMD_LOCKDOWN:
 		lockdown = 1;
 		HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
-		publishEvent(client, "LOCKDOWN - brightness control frozen", 0);
+		publishEvent(client, "LOCKDOWN - brightness control frozen", 1);
 		break;
 	}
 }
@@ -310,7 +326,8 @@ void userApp() {
 	}
 
 	//Accelerometer (LSM6DSL, I2C2) for physical tamper detection
-	if (BSP_ACCELERO_Init() != ACCELERO_OK) {
+	accelOk = (BSP_ACCELERO_Init() == ACCELERO_OK);
+	if (!accelOk) {
 		printf("Accelerometer init failed\r\n");
 	}
 	HAL_TIM_Base_Start_IT(&htim6);	//100 ms interrupt
