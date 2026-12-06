@@ -247,6 +247,32 @@ static void publishEvent(MQTTClient *client, const char *text, uint8_t urgent)
 }
 
 /*--------------------------------------------------------------------------
+ * Flash LED2 three times (6 toggles = LED ends in the state it started in)
+ --------------------------------------------------------------------------*/
+static void flashLed2(void)
+{
+	for (int i = 0; i < 6; i++) {
+		HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+		HAL_Delay(100);
+	}
+}
+
+/*--------------------------------------------------------------------------
+ * Log a rejected dashboard message, e.g. "REJECT cmd 'rm -rf /': unknown"
+ * ctl_sanitize cuts it to CTL_MAX_LEN and replaces unprintable bytes, so
+ * an attacker cannot inject newlines or a huge string into our log
+ --------------------------------------------------------------------------*/
+static void logReject(MQTTClient *client, const char *what, const char *msg, size_t len, ctl_result_t r)
+{
+	char clean[CTL_MAX_LEN + 1];
+	char text[64];
+
+	ctl_sanitize(msg, len, clean, sizeof(clean));
+	snprintf(text, sizeof(text), "REJECT %s '%s': %s", what, clean, ctl_result_str(r));
+	publishEvent(client, text, 0);
+}
+
+/*--------------------------------------------------------------------------
  * Subscribe to one topic and report the result
  --------------------------------------------------------------------------*/
 static void subscribeTopic(MQTTClient *client, char *topic)
@@ -302,7 +328,6 @@ static void applyCommand(MQTTClient *client, ctl_cmd_t cmd)
 void userApp() {
 	char signedMsg[SEC_MAX_MSG_LEN];
 	char textBuf[64];
-	char rejected[CTL_MAX_LEN + 1];
 	int32_t tempTenths;
 	uint32_t sessionId;
 	int32_t ret;
@@ -414,10 +439,7 @@ void userApp() {
 			else {
 				//Attack detected: log it and flash the LED
 				publishEvent(&client, sec_result_str(lastResult), 0);
-				for (int i = 0; i < 6; i++) {
-					HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
-					HAL_Delay(100);
-				}
+				flashLed2();
 			}
 		}
 
@@ -436,10 +458,7 @@ void userApp() {
 				applyCommand(&client, cmd);
 			}
 			else {
-				ctl_sanitize(controlMsg, (controlLen > CTL_MAX_LEN) ? CTL_MAX_LEN : controlLen,
-				             rejected, sizeof(rejected));
-				snprintf(textBuf, sizeof(textBuf), "REJECT cmd '%s': %s", rejected, ctl_result_str(r));
-				publishEvent(&client, textBuf, 0);
+				logReject(&client, "cmd", controlMsg, controlLen, r);
 			}
 		}
 
@@ -460,10 +479,7 @@ void userApp() {
 				printf("LED1 brightness %u%%\r\n", percent);
 			}
 			else {
-				ctl_sanitize(brightnessMsg, (brightnessLen > CTL_MAX_LEN) ? CTL_MAX_LEN : brightnessLen,
-				             rejected, sizeof(rejected));
-				snprintf(textBuf, sizeof(textBuf), "REJECT brightness '%s': %s", rejected, ctl_result_str(r));
-				publishEvent(&client, textBuf, 0);
+				logReject(&client, "brightness", brightnessMsg, brightnessLen, r);
 			}
 		}
 
@@ -479,10 +495,7 @@ void userApp() {
 				snprintf(textBuf, sizeof(textBuf), "TAMPER x=%d y=%d z=%d", xyz[0], xyz[1], xyz[2]);
 				publishEvent(&client, textBuf, 1);	//urgent: never throttled
 				publishString(&client, topicTamper, "1");
-				for (int i = 0; i < 6; i++) {
-					HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
-					HAL_Delay(100);
-				}
+				flashLed2();
 				HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);	//stays on until DISARM
 			}
 		}
