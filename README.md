@@ -30,7 +30,7 @@ The board subscribes to its own telemetry feed and checks each message. Good one
 - a rate limit per feed
 - `LOCKDOWN`: brightness control is frozen until `DISARM`
 
-Rejected commands are logged to `security-events` with unsafe characters removed.
+Rejected commands are logged to `security-events` with non-printable characters replaced by `?`.
 
 **Tamper alarm.** After `ARM`, the accelerometer is read every 100 ms. If any axis moves more than 300 mg for 2 readings in a row, the alarm trips: LED2 flashes then stays on, and `tamper-state` goes to 1. It stays on until `DISARM`.
 
