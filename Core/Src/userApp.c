@@ -31,6 +31,7 @@
 #include "userApp.h"
 #include "security.h"
 #include "control.h"
+#include "tamper.h"
 #include "stm32l475e_iot01_tsensor.h"
 #include "stm32l475e_iot01_accelero.h"
 #include <stdio.h>
@@ -43,6 +44,7 @@
 extern UART_HandleTypeDef huart1;
 extern RNG_HandleTypeDef hrng;
 extern TIM_HandleTypeDef htim2;	//PWM for LED1 brightness (PA5, TIM2_CH1)
+extern TIM_HandleTypeDef htim6;	//100 ms tick for tamper polling
 extern int network_wr(Network* n, unsigned char* buffer, int len, int timeout_ms);
 extern int network_rd(Network* n, unsigned char* buffer, int len, int timeout_ms);
 extern int net_if_init(void * if_ctxt);
@@ -69,10 +71,15 @@ static volatile uint8_t controlPending = 0, brightnessPending = 0;
 static char controlMsg[CTL_MAX_LEN + 1], brightnessMsg[CTL_MAX_LEN + 1];
 static size_t controlLen, brightnessLen;	//length the SENDER claimed (may be > CTL_MAX_LEN)
 
-static ctl_rate_t rateLimiter;	//shared by both control feeds
+//One limiter PER FEED: slider spam must not use up the budget for DISARM/LOCKDOWN
+static ctl_rate_t cmdLimiter, brightLimiter;
 static uint8_t lockdown = 0;
 static uint32_t lastEventTime = 0;
 static uint8_t eventSent = 0;
+
+//Tamper detection: TIM6 sets the flag, main loop reads the accelerometer
+static volatile uint8_t tamperPoll = 0;
+static tamper_t tamper;
 
 //Result of the last verification, handed from the callback to the main loop
 static volatile uint8_t verifyPending = 0;
@@ -134,6 +141,17 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
       break;
     }
   }
+}
+
+/*------------------------------------------------------------------
+ * Timer callback - TIM6 runs every 100 ms
+ * Only sets a flag: I2C reads are too slow for an interrupt
+ ------------------------------------------------------------------*/
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+	if (htim->Instance == TIM6) {
+		tamperPoll = 1;
+	}
 }
 
 /*--------------------------------------------------------------------------
@@ -203,11 +221,15 @@ static void publishString(MQTTClient *client, const char *topic, const char *tex
 /*--------------------------------------------------------------------------
  * Log a security event: always to PuTTY, to the cloud at most once every
  * EVENT_MIN_GAP_S seconds (Adafruit IO free tier: 30 messages/minute)
+ *
+ * urgent = 1 skips the throttle. Only for events an attacker cannot repeat
+ * from the internet (TAMPER: once per ARM, BOOT: once per power-up), so
+ * flooding junk commands can no longer hide them from the cloud log.
  --------------------------------------------------------------------------*/
-static void publishEvent(MQTTClient *client, const char *text)
+static void publishEvent(MQTTClient *client, const char *text, uint8_t urgent)
 {
 	printf("SECURITY EVENT: %s\r\n", text);
-	if (eventSent && (uint32_t)(uptimeSeconds - lastEventTime) < EVENT_MIN_GAP_S) {
+	if (!urgent && eventSent && (uint32_t)(uptimeSeconds - lastEventTime) < EVENT_MIN_GAP_S) {
 		printf("(not sent to cloud: event throttle)\r\n");
 		return;
 	}
@@ -236,19 +258,27 @@ static void subscribeTopic(MQTTClient *client, char *topic)
  --------------------------------------------------------------------------*/
 static void applyCommand(MQTTClient *client, ctl_cmd_t cmd)
 {
+	int16_t xyz[3];
+
 	switch (cmd) {
 	case CMD_ARM:
-		publishEvent(client, "ARMED");
+		BSP_ACCELERO_AccGetXYZ(xyz);	//current position becomes "normal"
+		tamper_arm(&tamper, xyz);
+		publishEvent(client, "ARMED", 0);
 		break;
 	case CMD_DISARM:
+		if (tamper.tripped) {
+			publishString(client, topicTamper, "0");	//only on change
+		}
+		tamper_disarm(&tamper);
 		lockdown = 0;
 		HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
-		publishEvent(client, "DISARMED");
+		publishEvent(client, "DISARMED", 0);
 		break;
 	case CMD_LOCKDOWN:
 		lockdown = 1;
 		HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
-		publishEvent(client, "LOCKDOWN - brightness control frozen");
+		publishEvent(client, "LOCKDOWN - brightness control frozen", 0);
 		break;
 	}
 }
@@ -278,6 +308,12 @@ void userApp() {
 	if (BSP_TSENSOR_Init() != TSENSOR_OK) {
 		printf("Temperature sensor init failed\r\n");
 	}
+
+	//Accelerometer (LSM6DSL, I2C2) for physical tamper detection
+	if (BSP_ACCELERO_Init() != ACCELERO_OK) {
+		printf("Accelerometer init failed\r\n");
+	}
+	HAL_TIM_Base_Start_IT(&htim6);	//100 ms interrupt
 
 	//New random session id every boot, from the hardware RNG (not rand())
 	if (HAL_RNG_GenerateRandomNumber(&hrng, &sessionId) != HAL_OK) {
@@ -310,12 +346,12 @@ void userApp() {
 
 	//BOOT event: an unexpected reboot (e.g. someone cut the power) shows on the dashboard
 	snprintf(textBuf, sizeof(textBuf), "BOOT session=%08lX", (unsigned long)sessionId);
-	publishEvent(&client, textBuf);
+	publishEvent(&client, textBuf, 1);	//urgent: a reboot must always reach the log
 	publishString(&client, topicTamper, "0");
 
 
 	while(1) {
-		ret = MQTTYield(&client, 500);	//check for published messages from cloud - do not remove!
+		ret = MQTTYield(&client, 100);	//check for published messages from cloud - do not remove! (100 ms to keep up with tamper polling)
 
 		/*
 		 * Display date/time every second
@@ -360,7 +396,7 @@ void userApp() {
 			}
 			else {
 				//Attack detected: log it and flash the LED
-				publishEvent(&client, sec_result_str(lastResult));
+				publishEvent(&client, sec_result_str(lastResult), 0);
 				for (int i = 0; i < 6; i++) {
 					HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
 					HAL_Delay(100);
@@ -377,7 +413,7 @@ void userApp() {
 			controlPending = 0;
 
 			r = ctl_parse_command(controlMsg, controlLen, &cmd);
-			if (r == CTL_OK && !ctl_rate_allow(&rateLimiter, uptimeSeconds)) r = CTL_RATE;
+			if (r == CTL_OK && !ctl_rate_allow(&cmdLimiter, uptimeSeconds)) r = CTL_RATE;
 
 			if (r == CTL_OK) {
 				applyCommand(&client, cmd);
@@ -386,7 +422,7 @@ void userApp() {
 				ctl_sanitize(controlMsg, (controlLen > CTL_MAX_LEN) ? CTL_MAX_LEN : controlLen,
 				             rejected, sizeof(rejected));
 				snprintf(textBuf, sizeof(textBuf), "REJECT cmd '%s': %s", rejected, ctl_result_str(r));
-				publishEvent(&client, textBuf);
+				publishEvent(&client, textBuf, 0);
 			}
 		}
 
@@ -400,7 +436,7 @@ void userApp() {
 
 			r = ctl_parse_brightness(brightnessMsg, brightnessLen, &percent);
 			if (r == CTL_OK && lockdown) r = CTL_LOCKED;
-			if (r == CTL_OK && !ctl_rate_allow(&rateLimiter, uptimeSeconds)) r = CTL_RATE;
+			if (r == CTL_OK && !ctl_rate_allow(&brightLimiter, uptimeSeconds)) r = CTL_RATE;
 
 			if (r == CTL_OK) {
 				__HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, percent * 10);	//0..1000
@@ -410,7 +446,27 @@ void userApp() {
 				ctl_sanitize(brightnessMsg, (brightnessLen > CTL_MAX_LEN) ? CTL_MAX_LEN : brightnessLen,
 				             rejected, sizeof(rejected));
 				snprintf(textBuf, sizeof(textBuf), "REJECT brightness '%s': %s", rejected, ctl_result_str(r));
-				publishEvent(&client, textBuf);
+				publishEvent(&client, textBuf, 0);
+			}
+		}
+
+		/*
+		 * Every 100 ms: read the accelerometer and check for tampering
+		 */
+		if (tamperPoll) {
+			int16_t xyz[3];
+			tamperPoll = 0;
+			BSP_ACCELERO_AccGetXYZ(xyz);	//mg on each axis
+
+			if (tamper_update(&tamper, xyz)) {
+				snprintf(textBuf, sizeof(textBuf), "TAMPER x=%d y=%d z=%d", xyz[0], xyz[1], xyz[2]);
+				publishEvent(&client, textBuf, 1);	//urgent: never throttled
+				publishString(&client, topicTamper, "1");
+				for (int i = 0; i < 6; i++) {
+					HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+					HAL_Delay(100);
+				}
+				HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);	//stays on until DISARM
 			}
 		}
 
