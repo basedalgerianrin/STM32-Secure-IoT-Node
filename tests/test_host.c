@@ -1,5 +1,5 @@
 /* Host unit tests: run on the laptop with gcc, NOT part of the firmware build.
- * gcc -Wall -Wextra -I Core/Inc tests/test_host.c Core/Src/control.c -o tests/run_tests && ./tests/run_tests
+ * gcc -Wall -Wextra -I Core/Inc tests/test_host.c Core/Src/control.c Core/Src/tamper.c -o tests/run_tests && ./tests/run_tests
  */
 #include <stdio.h>
 #include <string.h>
